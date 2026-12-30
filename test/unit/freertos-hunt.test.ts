@@ -76,6 +76,11 @@ describe("FreeRTOS without symbols", () => {
       assert.equal(h.alarm?.kind, "task-starved", JSON.stringify(h.events)); assert.equal(h.alarm!.running, "control"); assert.ok(h.alarm!.tasks!.some((t) => t.name === "comm"));
     });
   }
+  test("a PC clock that goes back does not hide the bug", async (c) => {
+    let time = Date.now(); c.mock.method(Date, "now", () => (time -= 1000));
+    const { h } = await replay("v0-f5");
+    assert.equal(h.alarm?.kind, "task-starved", JSON.stringify(h.events));
+  });
   test("a stack that becomes full is caught, with the right task", async () => {
     // The last 16 bytes of the stack of `comm` are written from picture 12 on.
     const { code, frames } = load("v0-f0"), a = analyzeFirmware(code, [RAM], 0), o = FreeRtos.find([{ address: RAM.address, data: frames[0] }], a.tracer)!;

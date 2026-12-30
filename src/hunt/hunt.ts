@@ -30,6 +30,15 @@ export interface HuntOptions {
 export type HuntState = "learning" | "watching" | "capturing" | "found" | "not-found" | "stopped" | "failed";
 export type AlarmKind = "queue" | "queue-already" | "halted" | "lockup" | "fault" | "in-fault-handler" | "interrupt-storm" | "restart" | "main-stuck" |
   "interrupts-stopped" | "task-stack" | "deadlock" | "task-stopped" | "task-starved";
+let wall = Date.now(), ticks = performance.now(), time = wall;
+/** The time of day, but it never goes back. A PC or WSL that sets its clock back would otherwise delay an alarm. */
+function now(): number {
+  const w = Date.now(), p = performance.now();
+  time += w >= wall ? w - wall : p - ticks;
+  wall = w; ticks = p;
+  return time;
+}
+
 export interface QueueSample { at: number; count: number; write: number; read: number; difference: number; }
 export interface Alarm {
   kind: AlarmKind; at: number; queue?: Queue; length?: number;
@@ -76,7 +85,7 @@ export class BugHunt {
   state: HuntState = "learning";
   readonly analysis: Analysis & { tracer: ThumbTracer };
   readonly queues: WatchedQueue[];
-  readonly started = Date.now();
+  readonly started = now();
   ended?: number;
   alarm?: Alarm;
   capture?: Capture;
@@ -157,7 +166,7 @@ export class BugHunt {
 
   private finish(state: HuntState): void {
     if (!this.active) return;
-    this.state = state; this.ended = Date.now();
+    this.state = state; this.ended = now();
     this.event("end", state);
     this.writeReport();
     for (const w of [...this.waiters]) w();
@@ -174,11 +183,11 @@ export class BugHunt {
   private async loop(): Promise<void> {
     const learn = this.opts.learnPolls ?? 6, deadline = this.started + this.opts.hours * 3_600_000;
     await this.snapshot(true);
-    while (!this.stopAsked && Date.now() < deadline) {
+    while (!this.stopAsked && now() < deadline) {
       const alarm = await this.poll(this.state === "learning");
       if (this.stopAsked) break;
       if (alarm) { await this.captureNow(alarm); return; }
-      if (this.failingSince && Date.now() - this.failingSince > GIVE_UP_MS) { this.finish("failed"); return; }
+      if (this.failingSince && now() - this.failingSince > GIVE_UP_MS) { this.finish("failed"); return; }
       if (this.state === "learning" && this.polls >= learn) {
         const early = this.finishLearning();
         if (early) { await this.captureNow(early); return; }
@@ -232,11 +241,11 @@ export class BugHunt {
     const r = await this.probe.readMany(list);
     if (!r.ok) {
       this.failures++; this.failuresInRow++;
-      if (this.failuresInRow === 1) { this.failingSince = Date.now(); this.event("read-failed", r.error.split("\n")[0]); }
+      if (this.failuresInRow === 1) { this.failingSince = now(); this.event("read-failed", r.error.split("\n")[0]); }
       return null;
     }
     const n = this.fast.length;
-    return { rounds: [...Array(ROUNDS)].map((_, i) => r.blocks.slice(i * n, (i + 1) * n)), slow: r.blocks.slice(ROUNDS * n, ROUNDS * n + this.slow.length), at: Date.now(),
+    return { rounds: [...Array(ROUNDS)].map((_, i) => r.blocks.slice(i * n, (i + 1) * n)), slow: r.blocks.slice(ROUNDS * n, ROUNDS * n + this.slow.length), at: now(),
       tasks: memoryOf(own.map((x, i) => ({ address: x.address, data: r.blocks[ROUNDS * n + this.slow.length + i] }))) };
   }
   private pick(ranges: Range[], blocks: Buffer[], v: Var): number {
@@ -337,7 +346,7 @@ export class BugHunt {
         .find((x) => x.d.size === 1 && all.every((s) => s.write < x.n && s.read < x.n));
       if (off) {
         const d = [...off.d][0];
-        return { kind: "queue-already", at: Date.now(), queue: w.queue, length: off.n, missing: d > off.n / 2 ? d - off.n : d,
+        return { kind: "queue-already", at: now(), queue: w.queue, length: off.n, missing: d > off.n / 2 ? d - off.n : d,
           samples: all.slice(-ROUNDS).map((s) => ({ ...s, difference: mod(s.write - s.read, off.n) })) };
       }
       w.state = "not-used";
@@ -352,7 +361,7 @@ export class BugHunt {
     for (const w of this.tasks.values()) w.learned = w.looks >= 4 && w.changes >= w.looks - 1;
     // Every other stack still has its fill pattern at the end, and this one does not: it was used up before we came.
     const all = [...(this.os?.tasks.values() ?? [])].filter((t) => t.state !== "ended"), full = all.filter((t) => t.neverUsed === undefined);
-    if (full.length && full.length * 2 < all.length) return { kind: "task-stack", at: Date.now(), tasks: full, already: true };
+    if (full.length && full.length * 2 < all.length) return { kind: "task-stack", at: now(), tasks: full, already: true };
     this.event("learned", `${this.queues.filter((w) => w.state === "watched").length} queues, ${this.life.filter((l) => l.alive).length} live counters`);
     return null;
   }
