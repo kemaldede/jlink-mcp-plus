@@ -1,7 +1,7 @@
 {
   "name": "jlink-mcp-plus",
   "displayName": "J-Link MCP Plus",
-  "description": "MCP server for SEGGER J-Link debug probes with a read-only lock, firmware backup, and an automatic bug hunt for bare-metal and FreeRTOS firmware. Fork of jlink-mcp.",
+  "description": "Let your AI assistant debug real embedded hardware through a SEGGER J-Link: automatic bug hunt, FreeRTOS support, crash diagnosis, live logs and firmware backup. Read-only by default.",
   "repository": {
     "type": "git",
     "url": "https://github.com/kemaldede/jlink-mcp-plus"

@@ -65,3 +65,19 @@ survives.
 
 Change the version in `package.json`, `package-lock.json` and `.claude-plugin/plugin.json` together. `npm test` fails if they
 differ. Never commit firmware, RAM, logs or serial numbers from a real board or probe.
+
+## Tests and code layout
+
+```bash
+npm test    # builds and runs about 500 tests; needs no hardware; use Linux, macOS or WSL
+```
+
+The tests use a simulated J-Link and recordings of real FreeRTOS firmware, and cannot reach a real probe. `npm run test:hil` can, and it changes the chip: use it only with a spare board.
+
+The bug hunt is in `src/hunt`: `thumb.ts` follows the machine code, `analyze.ts` finds what to watch, `freertos.ts` reads
+the tasks, `hunt.ts` watches, and `report.ts` writes the report. The lock is in `src/safety/policy.ts`.
+
+## Credits
+
+The OpenOCD and Black Magic Probe backends and the VS Code extension come from [jlink-mcp](https://github.com/Klievan/jlink-mcp). The test recordings in
+`test/fixtures/freertos` contain the FreeRTOS kernel, copyright Amazon.com, Inc., MIT license.
