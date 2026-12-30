@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+// A stand-in for SEGGER's J-Link Commander plus one STM32F103VC, for tests.
+// State lives in $FAKE_JLINK_STATE, so separate runs share one "chip".
+const fs = require("fs"), path = require("path");
+const dir = process.env.FAKE_JLINK_STATE;
+const P = (f) => path.join(dir, f);
+const st = JSON.parse(fs.readFileSync(P("state.json"), "utf8"));
+const flash = fs.readFileSync(P("flash.bin"));
+const BASE = 0x08000000, SECTOR = 2048, OPT = 0x1ffff800;
+const args = process.argv.slice(2);
+const out = (s) => process.stdout.write(s + "\n");
+const log = (s) => fs.appendFileSync(P("log.txt"), s + "\n");
+let connected = false, attach = false, inhibit = false, restartOnClose = true, touched = false;
+
+out("SEGGER J-Link Commander V9.78 (Compiled Sep 16 2026 16:50:38)");
+out("Connecting to J-Link ...O.K.\nFirmware: J-Link V9 compiled Jan  1 2020 00:00:00\nHardware version: V9.00");
+out(`S/N: 123456789\nLicense(s): GDB\nVTref=${st.vtref ?? "3.300"}V`);
+
+// RAM, and optionally a small firmware that lives while it is being read (state.sim).
+const RAM = 0x20000000, ram = fs.existsSync(P("ram.bin")) ? fs.readFileSync(P("ram.bin")) : Buffer.alloc(0xc000);
+const sim = st.sim;
+/** One moment passes: bytes arrive and are taken out, counters count, and at sim.failAt something breaks. */
+function live() {
+  if (!sim || st.halted) return;
+  sim.t = (sim.t || 0) + 1;
+  const broken = sim.failAt !== undefined && sim.t >= sim.failAt, q = sim.queue;
+  if (q && !(broken && sim.fail === "main-stuck")) {
+    let c = ram[q.count - RAM], w = ram[q.write - RAM], x = ram[q.read - RAM];
+    if (sim.t % 3 === 0) { ram[q.buffer - RAM + w] = sim.t; w = (w + 1) % q.length; c++; }          // the interrupt
+    else if (c > 0 && (sim.t % 3 === 1 || c > 5)) { x = (x + 1) % q.length; c--; }                   // the main program
+    if (broken && sim.fail === "lost" && !sim.done && c > 0) { c--; sim.done = true; }               // the bug
+    ram[q.count - RAM] = c; ram[q.write - RAM] = w; ram[q.read - RAM] = x;
+  }
+  if (broken && sim.fail === "restart" && !sim.done) { ram.fill(0); sim.done = true; }
+  for (const c of sim.ticks || []) ram.writeUInt32LE((ram.readUInt32LE(c - RAM) + 1) >>> 0, c - RAM);
+  if (!(broken && sim.fail === "main-stuck")) for (const c of sim.loops || []) ram.writeUInt32LE((ram.readUInt32LE(c - RAM) + 7) >>> 0, c - RAM);
+}
+const core = () => {
+  const broken = sim && sim.failAt !== undefined && (sim.t || 0) >= sim.failAt, f = broken ? sim.fail : "";
+  return { [0xe000edf0]: 0x00010001 | (st.halted ? 0x20002 : 0) | (f === "lockup" ? 0x80000 : 0), [0xe000ed08]: st.vtor ?? BASE,
+    [0xe000ed04]: f === "crash" ? 3 : f === "storm" ? 40 : 0, [0xe000ed28]: f === "crash" ? 0x8200 : 0, [0xe000ed2c]: f === "crash" ? 0x40000000 : 0,
+    [0xe000101c]: st.halted ? 0xffffffff : BASE + 0x120 };
+};
+
+function connect() {
+  if (connected) return true;
+  touched = true; log("CONNECT" + (attach && inhibit ? " gentle" : " normal"));
+  if (st.unreachable) {
+    if (!(attach && inhibit)) { log("RESET by J-Link itself"); st.halted = false; }
+    out("Cannot connect to target."); return false;
+  }
+  connected = true; out("Cortex-M4 identified."); return true;
+}
+function read(a, n) {
+  const b = Buffer.alloc(n);
+  for (let i = 0; i < n; i++) {
+    const x = a + i;
+    if (x >= BASE && x < BASE + flash.length) b[i] = st.protected ? 0 : flash[x - BASE];
+    else if (x >= OPT && x < OPT + 24) b[i] = 0xa5;
+    else if (x >= RAM && x < RAM + ram.length) b[i] = ram[x - RAM];
+    else if (x >= 0xe0000000) b[i] = ((core()[(x & ~3) >>> 0] ?? 0) >>> (8 * (x & 3))) & 0xff;
+  }
+  if (st.noisy && a === BASE) { st.reads = (st.reads || 0) + 1; b[100] ^= st.reads & 1; }
+  return b;
+}
+function eraseSectors(from, to) {
+  for (let s = Math.floor((from - BASE) / SECTOR); s <= Math.floor((to - BASE) / SECTOR); s++) flash.fill(0xff, s * SECTOR, (s + 1) * SECTOR);
+}
+function put(a, data) { eraseSectors(a, a + data.length - 1); data.copy(flash, a - BASE); if (st.badWrite) flash[a - BASE + 5] ^= 1; }
+function load(file, addr) {
+  const raw = fs.readFileSync(file);
+  if (file.endsWith(".bin")) return put(addr, raw);
+  if (file.endsWith(".elf")) {
+    const off = raw.readUInt32LE(28), n = raw.readUInt16LE(44);
+    for (let i = 0; i < n; i++) { const p = off + 32 * i, sz = raw.readUInt32LE(p + 16);
+      if (raw.readUInt32LE(p) === 1 && sz) put(raw.readUInt32LE(p + 12), raw.subarray(raw.readUInt32LE(p + 4), raw.readUInt32LE(p + 4) + sz)); }
+  }
+}
+if (args.includes("-autoconnect")) connect();
+for (const line of fs.readFileSync(0, "utf8").split("\n")) {
+  const w = line.trim().split(/[\s,]+/), c = (w[0] || "").toLowerCase();
+  if (!c) continue;
+  if (c === "exit") break;
+  log("CMD " + line.trim());
+  if (c === "exec") {
+    if (/ForceAttachTarget = 1/.test(line)) attach = true;
+    else if (/InhibitConnectRetries = 1/.test(line)) inhibit = true;
+    else if (/SetRestartOnClose = 0/.test(line)) restartOnClose = false;
+    else out("ERROR: Command not found.");
+    continue;
+  }
+  if (c === "connect") { connect(); continue; }
+  if (c === "showhwstatus") { out(`VTref=${st.vtref ?? "3.300"}V\nITarget=0mA\nTCK=0 TDI=0 TDO=0 TMS=1 TRES=1 TRST=0`); continue; }
+  if (c === "expdevlist") {
+    fs.writeFileSync(line.trim().split(/\s+/).slice(1).join(" "), '"Manufacturer", "Device", "Core", {Flash areas}, {RAM areas}\r\n' +
+      '"ST", "STM32F103VC", "Cortex-M3", { {0x08000000, 0x00040000}, {0x1FFFF800, 0x00000018} }, {0x20000000, 0x0000C000}\r\n');
+    continue;
+  }
+  if (!connect()) continue;
+  if (c === "mem") {
+    if (fs.existsSync(P("no-answer"))) { out("Could not read memory."); continue; }
+    if (st.failReads > 0) { st.failReads--; out("Could not read memory."); continue; }
+    const a = parseInt(w[1], 16), b = read(a, parseInt(w[2], 16));
+    if (a === 0xe000edf0) live();
+    for (let i = 0; i < b.length; i += 16) out(`${(a + i).toString(16).toUpperCase().padStart(8, "0")} = ${[...b.subarray(i, i + 16)].map((x) => x.toString(16).toUpperCase().padStart(2, "0")).join(" ").padEnd(48)} ${[...b.subarray(i, i + 16)].map((x) => x >= 32 && x < 127 ? String.fromCharCode(x) : ".").join("")}`);
+  } else if (c === "savebin") { if (st.saveFails) out("Failed to read target memory."); else fs.writeFileSync(w[1], read(parseInt(w[2], 16), parseInt(w[3], 16))); }
+  else if (c === "loadfile") { load(w[1], w[2] && parseInt(w[2], 16)); out("O.K."); }
+  else if (c === "erase") { if (w[1]) eraseSectors(parseInt(w[1], 16), parseInt(w[2], 16)); else flash.fill(0xff); }
+  else if (c === "halt") st.halted = true;
+  else if (c === "go") st.halted = false;
+  else if (c === "r") { st.halted = true; log("RESET asked"); }
+  else if (c === "regs") out("PC = 08001000, CycleCnt = 00000000\nR0 = 20000000, R1 = 00000001, R2 = 00000000, R3 = 00000000\nSP(R13)= 20007FC0, MSP= 20007FC0, PSP= 00000000, R14(LR) = 08002001\nXPSR = 61000000: APSR = nZCvq, EPSR = 01000000, IPSR = 000 (NoException)");
+}
+if (touched && restartOnClose) st.halted = false;
+fs.writeFileSync(P("state.json"), JSON.stringify(st)); fs.writeFileSync(P("flash.bin"), flash);
+if (sim) fs.writeFileSync(P("ram.bin"), ram);

@@ -1,0 +1,11 @@
+{
+  "_comment": "Example MCP client config. Replace the path with the folder where you built this server. No device is set: search_devices finds J-Link's exact name of your chip, and set_device selects it.",
+  "mcpServers": {
+    "jlink": {
+      "command": "node",
+      "args": [
+        "<path to jlink-mcp-plus>/out/mcp/standalone.js"
+      ]
+    }
+  }
+}
